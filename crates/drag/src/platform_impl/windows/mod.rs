@@ -36,6 +36,7 @@ use windows::{
 };
 
 mod image;
+mod verbatim;
 
 static mut OLE_RESULT: Result<()> = Ok(());
 static OLE_UNINITIALIZE: Once = Once::new();
@@ -232,7 +233,18 @@ pub fn start_drag<W: HasWindowHandle, F: Fn(DragResult, CursorPosition) + Send +
 
                 let mut paths = Vec::new();
                 for f in files {
-                    paths.push(dunce::canonicalize(f)?);
+                    // An absolute path is already what the shell wants.
+                    // Canonicalizing it is what breaks it: `dunce` keeps the
+                    // verbatim `\\?\` form for network paths, for paths over
+                    // MAX_PATH and for reserved names such as `CON`, none of
+                    // which the shell can parse in that form, and it fails
+                    // outright on FUSE-backed volumes with
+                    // ERROR_UNRECOGNIZED_VOLUME, taking the whole drag with it.
+                    if f.is_absolute() {
+                        paths.push(f);
+                    } else {
+                        paths.push(dunce::canonicalize(&f).unwrap_or(f));
+                    }
                 }
 
                 let data_object: IDataObject = get_file_data_object(&paths)?;
@@ -394,9 +406,21 @@ fn get_shell_item_array(paths: &[PathBuf]) -> crate::Result<IShellItemArray> {
     }
 }
 
+/// A path as `ILCreateFromPathW` takes it: UTF-16, NUL-terminated, and
+/// without a verbatim `\\?\` prefix, which it cannot parse. A caller that
+/// canonicalized its paths with `std::fs::canonicalize` hands over that form
+/// for every path.
+fn shell_path(path: &Path) -> Vec<u16> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    verbatim::strip_prefix(&wide)
+        .into_iter()
+        .chain(once(0))
+        .collect()
+}
+
 fn get_file_item_id(path: &Path) -> crate::Result<*mut Common::ITEMIDLIST> {
     unsafe {
-        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();
+        let wide_path = shell_path(path);
         let pidl =
             windows::Win32::UI::Shell::ILCreateFromPathW(PCWSTR::from_raw(wide_path.as_ptr()));
         if pidl.is_null() {
@@ -419,6 +443,9 @@ mod tests {
     }
 
     #[test]
+    // Resolving a name that does not exist goes out to the network and can sit
+    // for a long time on a runner, so this is not part of the default run.
+    #[ignore = "resolves a nonexistent host"]
     fn get_file_item_id_returns_error_for_unc_nonexistent() {
         let path = PathBuf::from(r"\\nonexistent_server_drag_rs\share\file.png");
         let result = get_file_item_id(&path);
@@ -433,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "resolves a nonexistent host"]
     fn get_file_data_object_returns_error_not_panic_for_bad_paths() {
         let paths = vec![PathBuf::from(r"\\nonexistent_server\share\file.png")];
         let result = get_file_data_object(&paths);
@@ -441,8 +469,55 @@ mod tests {
 
     #[test]
     fn get_file_item_id_succeeds_for_existing_file() {
-        let path = PathBuf::from(r"C:\Windows\System32\notepad.exe");
+        let path = std::env::current_exe().expect("current exe");
         let result = get_file_item_id(&path);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn get_file_item_id_accepts_a_verbatim_disk_path() {
+        // What a caller gets from `std::fs::canonicalize`.
+        let exe = std::env::current_exe().expect("current exe");
+        let verbatim = std::fs::canonicalize(&exe).expect("canonicalize");
+        assert!(
+            verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+            "expected a verbatim path, got {}",
+            verbatim.display()
+        );
+        assert!(get_file_item_id(&verbatim).is_ok());
+    }
+
+    #[test]
+    fn a_plain_local_path_produces_a_data_object() {
+        let exe = std::env::current_exe().expect("current exe");
+        assert!(get_file_data_object(&[exe]).is_ok());
+    }
+
+    #[test]
+    fn a_path_longer_than_max_path_produces_a_data_object() {
+        let root = std::env::temp_dir().join(format!("drag-rs-{}", std::process::id()));
+        let dir = root.join("a".repeat(120)).join("b".repeat(120));
+        // `std::fs` reaches a path this long through the verbatim form itself.
+        std::fs::create_dir_all(&dir).expect("create a long directory");
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"").expect("create a file in it");
+
+        let result = get_file_data_object(std::slice::from_ref(&file));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(file.as_os_str().len() > 260, "{}", file.display());
+        assert!(
+            result.is_ok(),
+            "the shell refused {}: {:?}",
+            file.display(),
+            result.err()
+        );
+    }
+
+    #[test]
+    fn one_bad_path_refuses_the_whole_drag() {
+        let exe = std::env::current_exe().expect("current exe");
+        let bad = PathBuf::from(r"C:\__nonexistent_drag_rs_test__\a.txt");
+        assert!(get_file_data_object(&[exe, bad]).is_err());
     }
 }
